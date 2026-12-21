@@ -36,17 +36,16 @@ function percent(value: number) {
 	return `${(value * 100).toFixed(1)}%`;
 }
 
-function resultCard(target: string, modelId: string, analysis: Analysis, timedOut: boolean) {
+function rankingRows(modelId: string, analysis: Analysis, mode: "preview" | "timeout" | "final") {
+	const preview = mode === "preview";
 	const { results, used_outputs, probability } = analysis;
 	const requested = results.findIndex(item => item.model === modelId);
 	const ranks = results.slice(0, 5).map((_, index) => index);
 	if (requested >= ranks.length) ranks.push(requested);
-	const summary = [timedOut && "部分超时", `有效样本 ${used_outputs}/3`,
-		probability == null ? "仅排名，无置信度" : "库内置信度",
+	const summary = [preview && "临时排名", mode === "timeout" && "部分超时", `有效样本 ${used_outputs}/3`,
+		probability == null ? "无置信度" : "库内置信度",
 		requested < 0 && "库内无同名 ID"].filter(Boolean).join(" · ");
-	return jsx("card", {
-		head: `指纹候选 · ${target}`, status: "done",
-		children: jsx("col", { children: [
+	return jsx("col", { children: [
 			jsx("text", { text: summary, tone: "muted" }),
 			...ranks.map(index => {
 				const candidate = results[index];
@@ -58,9 +57,8 @@ function resultCard(target: string, modelId: string, analysis: Analysis, timedOu
 					probability != null && candidate.probability != null && jsx("text", { text: percent(candidate.probability), tone }),
 				] });
 			}),
-			jsx("text", { text: "仅比较库内候选，不证明路由 · /fp close 收起", tone: "muted" }),
-		] }),
-	});
+			!preview && jsx("text", { text: "仅比较库内候选，不证明路由 · /fp close 收起", tone: "muted" }),
+	] });
 }
 
 export default function fingerprint(pi: ExtensionAPI) {
@@ -103,12 +101,20 @@ export default function fingerprint(pi: ExtensionAPI) {
 			const started = Date.now();
 			const elapsed = signal("0s");
 			const rows = [0, 1, 2].map(sampleRow);
+			const preview = signal<Analysis | null | undefined>(undefined);
+			const finished: Sample[] = [];
 			const timer = setInterval(() => elapsed.set(`${Math.floor((Date.now() - started) / 1000)}s`), 1000);
 			try {
 				ui.setWidget("omp-fp", () => jsx("card", {
 					head: `模型指纹 · ${target}`, status: "running",
 					children: jsx("col", { children: [
 						() => stage() ? jsx("spinner", { label: stage(), tone: "accent" }) : rows.map(row => row.view),
+						() => {
+							const current = preview();
+							if (current === undefined) return;
+							return current?.prediction ? rankingRows(model.id, current, "preview")
+								: jsx("text", { text: "暂时无法排名，等待其他样本", tone: "muted" });
+						},
 						jsx("text", { text: () => `已用 ${elapsed()} · 采集限时 120 秒 · /fp cancel 取消`, tone: "muted" }),
 					] }),
 				}));
@@ -120,11 +126,27 @@ export default function fingerprint(pi: ExtensionAPI) {
 				controller.signal.throwIfAborted();
 				stage.set("");
 				const deadline = AbortSignal.timeout(120_000);
-				const result = await detector.detect(
+				const scorer = detector;
+				const result = await scorer.detect(
 					{ api, baseUrl: model.baseUrl, model: model.id, apiKey, count: 3 },
 					{
 						signal: AbortSignal.any([controller.signal, deadline]),
-						onSample: (index, sample) => rows[index].update(sample),
+						onSample(index, sample) {
+							rows[index].update(sample);
+							if (sample.state !== "complete" && sample.state !== "truncated") return;
+							finished[index] = sample;
+							const replies = finished.filter(Boolean);
+							// detect() scores the final trio. Keep previews in challenge order.
+							if (replies.length === 3) return;
+							// The SDK rethrows callback errors outside the detect promise.
+							let temporary: Analysis | null;
+							try {
+								temporary = scorer.analyze(replies);
+							} catch {
+								temporary = null;
+							}
+							preview.set(temporary);
+						},
 					},
 				);
 				controller.signal.throwIfAborted();
@@ -133,9 +155,9 @@ export default function fingerprint(pi: ExtensionAPI) {
 				// Cancellation skips SDK scoring, even for already completed replies.
 				if (deadline.aborted && !analysis) {
 					// SDK 0.4 marks even filled samples cancelled when a sibling times out.
-					const finished = samples.filter(s => s.state === "complete" || s.state === "truncated" ||
+					const retained = samples.filter(s => s.state === "complete" || s.state === "truncated" ||
 						(s.state === "cancelled" && s.count >= s.expected_count));
-					if (finished.length) analysis = detector.analyze(finished);
+					if (retained.length) analysis = scorer.analyze(retained);
 				}
 				if (!analysis?.prediction) {
 					const status = samples.find(s => s.error?.includes("HTTP"))?.error?.match(/\bHTTP\s+[45]\d\d\b/i)?.[0];
@@ -147,7 +169,10 @@ export default function fingerprint(pi: ExtensionAPI) {
 				}
 				const ranking = analysis;
 				const timedOut = deadline.aborted;
-				ui.setWidget("omp-fp", () => resultCard(target, model.id, ranking, timedOut));
+				ui.setWidget("omp-fp", () => jsx("card", {
+					head: `指纹候选 · ${target}`, status: "done",
+					children: rankingRows(model.id, ranking, timedOut ? "timeout" : "final"),
+				}));
 				showingResult = true;
 			} catch {
 				if (controller.signal.aborted) return ui.notify("已取消指纹检测。", "info");
