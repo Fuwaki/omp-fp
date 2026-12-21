@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { jsx, signal } from "@oh-my-pi/pi-tui";
-import { loadDetector, type DetectConfig, type Detector, type Sample } from "lmfpd-sdk";
+import { loadDetector, type Analysis, type DetectConfig, type Detector, type Sample } from "lmfpd-sdk";
 
 const protocols: Record<string, DetectConfig["api"]> = {
 	"openai-completions": "chat_completions",
@@ -30,10 +30,49 @@ function sampleRow(index: number) {
 	};
 }
 
+function percent(value: number) {
+	if (value < 0.001) return "<0.1%";
+	if (value > 0.999) return ">99.9%";
+	return `${(value * 100).toFixed(1)}%`;
+}
+
+function resultCard(target: string, modelId: string, analysis: Analysis, timedOut: boolean) {
+	const { results, used_outputs, probability } = analysis;
+	const requested = results.findIndex(item => item.model === modelId);
+	const ranks = results.slice(0, 5).map((_, index) => index);
+	if (requested >= ranks.length) ranks.push(requested);
+	const summary = [timedOut && "部分超时", `有效样本 ${used_outputs}/3`,
+		probability == null ? "仅排名，无置信度" : "库内置信度",
+		requested < 0 && "库内无同名 ID"].filter(Boolean).join(" · ");
+	return jsx("card", {
+		head: `指纹候选 · ${target}`, status: "done",
+		children: jsx("col", { children: [
+			jsx("text", { text: summary, tone: "muted" }),
+			...ranks.map(index => {
+				const candidate = results[index];
+				const name = candidate.display_name || candidate.model;
+				const tone = index === 0 ? "accent" : "neutral";
+				return jsx("row", { gap: "sm", children: [
+					jsx("text", { text: `${index + 1}. ${name}${index === requested ? "（请求）" : ""}`, tone, grow: 1 }),
+					jsx("text", { text: candidate.family_name || candidate.family, tone: "muted" }),
+					probability != null && candidate.probability != null && jsx("text", { text: percent(candidate.probability), tone }),
+				] });
+			}),
+			jsx("text", { text: "仅比较库内候选，不证明路由 · /fp close 收起", tone: "muted" }),
+		] }),
+	});
+}
+
 export default function fingerprint(pi: ExtensionAPI) {
 	let detector: Detector | undefined;
 	let active: AbortController | undefined;
+	let showingResult = false;
 	pi.on("session_shutdown", () => active?.abort());
+	pi.on("before_agent_start", (_, ctx) => {
+		if (!showingResult) return;
+		showingResult = false;
+		ctx.ui.setWidget("omp-fp", undefined);
+	});
 	pi.registerCommand("fp", {
 		description: "实时检测当前模型指纹（3 次独立请求，可能计费）· /fp cancel 取消",
 		async handler(args, ctx) {
@@ -43,7 +82,11 @@ export default function fingerprint(pi: ExtensionAPI) {
 				active.abort();
 				return;
 			}
-			if (args.trim()) return ui.notify("/fp 检测当前模型 · /fp cancel 取消", "info");
+			if (args.trim() === "close" && !active) {
+				showingResult = false;
+				return ui.setWidget("omp-fp", undefined);
+			}
+			if (args.trim()) return ui.notify("/fp 检测当前模型 · /fp cancel 取消 · /fp close 收起结果", "info");
 			if (active) return;
 			if (!model) return ui.notify("请先选择模型。", "warning");
 			const api = protocols[model.api];
@@ -55,6 +98,7 @@ export default function fingerprint(pi: ExtensionAPI) {
 			const target = `${model.provider}/${model.id}`;
 			const controller = new AbortController();
 			active = controller;
+			showingResult = false;
 			const stage = signal("读取模型认证");
 			const started = Date.now();
 			const elapsed = signal("0s");
@@ -101,16 +145,17 @@ export default function fingerprint(pi: ExtensionAPI) {
 					else if (!status && samples.some(s => s.count)) reason = "返回的有效数字不足";
 					return ui.notify(`${target} · 无法判断：${reason}。`, "warning");
 				}
-				const confidence = analysis.probability == null ? "无置信度" : `库内置信度 ${(analysis.probability * 100).toFixed(1)}%`;
-				const note = deadline.aborted ? "部分请求超时 · " : "";
-				ui.notify(`${target} · ${note}有效样本 ${analysis.used_outputs}/3\n指纹最接近 ${analysis.prediction_name || analysis.prediction} · ${confidence}\n仅反映本轮抽样，不能证明实际路由。`, "info");
+				const ranking = analysis;
+				const timedOut = deadline.aborted;
+				ui.setWidget("omp-fp", () => resultCard(target, model.id, ranking, timedOut));
+				showingResult = true;
 			} catch {
 				if (controller.signal.aborted) return ui.notify("已取消指纹检测。", "info");
 				// Provider errors can contain sensitive request details.
 				ui.notify(`${target} · ${stage() || "请求模型或计算指纹"}失败。`, "error");
 			} finally {
 				clearInterval(timer);
-				ui.setWidget("omp-fp", undefined);
+				if (!showingResult) ui.setWidget("omp-fp", undefined);
 				active = undefined;
 			}
 		},
