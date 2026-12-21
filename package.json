@@ -1,0 +1,8 @@
+{
+  "name": "omp-fp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "omp": { "extensions": ["./index.ts"] },
+  "dependencies": { "lmfpd-sdk": "0.4.0" }
+}
